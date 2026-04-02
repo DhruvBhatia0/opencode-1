@@ -144,6 +144,7 @@ export namespace SessionCompaction {
         cfg: Config.Info
         modelMessages: import("ai").ModelMessage[]
         originalMessages: MessageV2.WithParts[]
+        allMessages: MessageV2.WithParts[]
         userMessage: MessageV2.User
         input: {
           parentID: MessageID
@@ -188,40 +189,47 @@ export namespace SessionCompaction {
           if (text) simpleMessages.push({ role: m.role, content: text })
         }
 
-        log.info("morph compaction input", {
-          count: simpleMessages.length,
-          ratio: compressionRatio,
-          messages: JSON.stringify(simpleMessages),
-        })
-
         const result = yield* Effect.promise(() => morph.compact({ messages: simpleMessages, compressionRatio }))
 
-        log.info("morph compaction output", {
-          count: result.messages.length,
-          messages: JSON.stringify(result.messages),
-        })
-
-        // Delete all old messages, then insert the compacted ones.
-        log.info("morph compaction deleting old messages", {
-          count: params.originalMessages.length,
-          ids: params.originalMessages.map((m) => m.info.id),
-        })
-        for (const msg of params.originalMessages) {
+        // Delete all old messages (including replay and compaction trigger), then insert the compacted ones.
+        // Use allMessages (the full unsliced list) to ensure nothing is left behind.
+        for (const msg of params.allMessages) {
           yield* session.removeMessage({
             sessionID: params.input.sessionID,
             messageID: msg.info.id,
           })
         }
 
-        // Insert compacted messages.
-        const insertedIds: string[] = []
+        // Insert compaction boundary marker FIRST so that assistant summary messages
+        // can reference it via parentID. filterCompacted needs: assistant.parentID === compactionMarker.id
+        // to detect the compaction boundary correctly.
+        const compactionMarker = yield* session.updateMessage({
+          id: MessageID.ascending(),
+          role: "user",
+          sessionID: params.input.sessionID,
+          model: params.userMessage.model,
+          agent: params.userMessage.agent,
+          time: { created: Date.now() },
+        })
+        yield* session.updatePart({
+          id: PartID.ascending(),
+          messageID: compactionMarker.id,
+          sessionID: params.input.sessionID,
+          type: "compaction",
+          auto: params.input.auto,
+          overflow: params.input.overflow,
+        })
+
+        // Insert compacted messages. Assistant summaries point parentID to the compaction marker
+        // so that filterCompacted can find the boundary.
+
         for (const compactedMsg of result.messages) {
           const role = compactedMsg.role
           if (role === "assistant" || role === "system") {
             const assistantMsg: MessageV2.Assistant = {
               id: MessageID.ascending(),
               role: "assistant",
-              parentID: params.input.parentID,
+              parentID: compactionMarker.id,
               sessionID: params.input.sessionID,
               mode: "compaction",
               agent: "compaction",
@@ -244,7 +252,6 @@ export namespace SessionCompaction {
               text: compactedMsg.content,
               time: { start: Date.now(), end: Date.now() },
             })
-            insertedIds.push(assistantMsg.id)
           } else {
             const userMsg = yield* session.updateMessage({
               id: MessageID.ascending(),
@@ -262,27 +269,8 @@ export namespace SessionCompaction {
               text: compactedMsg.content,
               time: { start: Date.now(), end: Date.now() },
             })
-            insertedIds.push(userMsg.id)
           }
         }
-
-        // Log final state
-        const finalMsgs = yield* session
-          .messages({ sessionID: params.input.sessionID })
-          .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed([] as MessageV2.WithParts[])))
-        log.info("morph compaction complete", {
-          original: params.originalMessages.length,
-          compacted: result.messages.length,
-          inserted: insertedIds,
-          finalMessageCount: finalMsgs.length,
-          finalMessages: finalMsgs.map((m) => ({
-            id: m.info.id,
-            role: m.info.role,
-            mode: m.info.role === "assistant" ? m.info.mode : undefined,
-            summary: m.info.role === "assistant" ? m.info.summary : undefined,
-            partTypes: m.parts.map((p) => p.type),
-          })),
-        })
 
         return "continue" as const
       })
@@ -451,6 +439,7 @@ When constructing the summary, try to stick to this template:
             cfg,
             modelMessages,
             originalMessages: msgs,
+            allMessages: input.messages,
             userMessage,
             input,
             ctx,

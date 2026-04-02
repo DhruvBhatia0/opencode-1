@@ -1076,13 +1076,25 @@ export function Session() {
                   if (isCompactionTrigger) {
                     return (
                       <box marginTop={1} paddingLeft={2}>
-                        <text fg={theme.textMuted}>▣ Compaction · morph</text>
+                        <text fg={theme.textMuted}>▣ Compaction · {sync.data.config.compaction?.provider ?? "morph"}</text>
                       </box>
                     )
                   }
 
-                  // Hide summary messages (compaction output, LLM context only)
+                  // Hide all compacted messages (both summary assistants and their
+                  // paired user messages) that were inserted by the compaction provider.
                   if (isSummary) return <></>
+                  if (
+                    message.role === "user" &&
+                    lastCompIdx >= 0 &&
+                    index() > lastCompIdx
+                  ) {
+                    // Check if the next message is a summary assistant — if so, this
+                    // user message is part of the compacted output and should be hidden.
+                    const msgs = messages()
+                    const next = index() + 1 < msgs.length ? msgs[index() + 1] : undefined
+                    if (next && next.role === "assistant" && (next as AssistantMessage).summary === true) return <></>
+                  }
 
                   return (
                   <Switch>
